@@ -42,6 +42,11 @@ for year in years[toConvert]:
                 print(f"  Deleting: {file.name}")
             os.remove(file.path)
 
+    os.remove(f"{yearDir}/locations.txt")
+    with open("{yearDir}/locations.txt", "w") as file:
+        file.write(f"Subject: {toConvert}")
+        file.close()
+
     pdfs = []
     with os.scandir(yearDir) as dih:
         for file in dih:
@@ -72,10 +77,11 @@ for year in years[toConvert]:
             prefix = f"{year}_{m.group(1)}" if m else f"{year}_{file.stem}"
 
             isMcqSubject = any(sub in toConvert.lower() for sub in ("physics", "chem", "bio"))
+            startPage = 4 if isMcqSubject else 2
             mode = "mcq" if (isMcqSubject and "Paper1" in file.name) else "normal"
 
             print(f"  questions {file.name}  (mode={mode})")
             subprocess.run(
-                ["python3", "questions.py", f"{yearDir}/{file.name}", yearDir, prefix, mode],
+                ["python3", "questions.py", f"{yearDir}/{file.name}", yearDir, prefix, mode, str(startPage), f"../papers/{sys.argv[1]}/{toConvert}"],
                 check=True,
             )

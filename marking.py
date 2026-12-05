@@ -12,10 +12,10 @@ startTime = time.time()
 questionHead = re.compile(r"^\s*(\d{1,2})\b")
 
 def scanMarkingScheme(path):
-    segments = []
+    allSegments = []
     started = False
-    isMcq = False
-    mcqAlreadySeen = False  
+    sawSection2 = False
+
     with pdfplumber.open(path) as pdf:
         for pageNumber, page in enumerate(pdf.pages):
             pageText = re.sub(r"\s+", " ", page.extract_text() or "")
@@ -27,53 +27,17 @@ def scanMarkingScheme(path):
                 else:
                     continue
 
+            if not sawSection2 and re.search(r"\bSection\s+2\b", pageText, re.IGNORECASE):
+                sawSection2 = True
+                print(f"[marking] page {pageNumber}: Section 2 detected, switching to normal mode")
+
             tables = sorted(page.find_tables(), key=lambda t: t.bbox[1])
             for table in tables:
                 rows = table.rows
                 if not rows:
                     continue
 
-                if not isMcq and not mcqAlreadySeen:
-                    firstRow = rows[0]
-                    texts = []
-                    for cell in firstRow.cells:
-                        if cell is not None:
-                            texts.append(
-                                (page.crop(cell).extract_text() or "").strip().lower()
-                            )
-                        else:
-                            texts.append("")
-                    if (len(texts) >= 3
-                            and "question" in texts[0]
-                            and "answer" in texts[1]
-                            and "mark" in texts[2]):
-                        isMcq = True
-
-                # --- MCQ processing ---
-                if isMcq:
-                    mcqRowPresent = False
-                    for row in rows:
-                        cells = []
-                        for c in row.cells:
-                            cells.append(
-                                (page.crop(c).extract_text() or "").strip()
-                                if c else ""
-                            )
-                        if len(cells) >= 3:
-                            if (cells[0].rstrip(".").isdigit()
-                                    and cells[1].strip().upper() in {"A", "B", "C", "D", "E"}
-                                    and cells[2].rstrip(".").isdigit()):
-                                mcqRowPresent = True
-                                break
-
-                    if mcqRowPresent:
-                        segments.append((pageNumber, "MCQ", table.bbox))
-                        continue
-
-                    print(f"[marking] page {pageNumber}: leaving MCQ mode "
-                          f"(table no longer MCQ-shaped)")
-                    isMcq = False
-                    mcqAlreadySeen = True
+                isMcq = not sawSection2
 
                 qnumPerRow = []
                 for row in rows:
@@ -87,36 +51,47 @@ def scanMarkingScheme(path):
                     qnumPerRow.append(qnum)
 
                 if any(row.bbox is None for row in rows):
-                    segments.append((pageNumber, None, table.bbox))
+                    allSegments.append((isMcq, pageNumber, None, table.bbox))
                     continue
 
-                questionRows = [i for i, q in enumerate(qnumPerRow)
-                                if q is not None]
+                questionRows = [i for i, q in enumerate(qnumPerRow) if q is not None]
                 if not questionRows:
-                    segments.append((pageNumber, None, table.bbox))
+                    allSegments.append((isMcq, pageNumber, None, table.bbox))
                     continue
 
                 firstQRow = questionRows[0]
                 if firstQRow > 0:
-                    segments.append((pageNumber, None, (
+                    allSegments.append((isMcq, pageNumber, None, (
                         table.bbox[0],
                         rows[0].bbox[1],
                         table.bbox[2],
                         rows[firstQRow].bbox[1],
                     )))
 
-                # One segment per question
                 for j, startIdx in enumerate(questionRows):
                     endIdx = (questionRows[j + 1]
                               if j + 1 < len(questionRows) else len(rows))
                     top = rows[startIdx].bbox[1]
                     bottom = (rows[endIdx].bbox[1]
                               if endIdx < len(rows) else table.bbox[3])
-                    segments.append((pageNumber, qnumPerRow[startIdx], (
+                    allSegments.append((isMcq, pageNumber, qnumPerRow[startIdx], (
                         table.bbox[0], top, table.bbox[2], bottom,
                     )))
 
-    return segments
+    if not sawSection2:
+        print("[marking] No Section 2 detected. Treating all segments as normal.")
+        allSegments = [(False, p, q, b) for _, p, q, b in allSegments]
+
+    mcqSegments = []      
+    normalSegments = []       
+    for isMcq, p, q, b in allSegments:
+        if isMcq:
+            mcqSegments.append((p, b))
+        else:
+            normalSegments.append((p, q, b))
+
+    return mcqSegments, normalSegments
+
 
 def groupPagesByQuestion(scannedPages):
     groups = []
@@ -132,45 +107,49 @@ def groupPagesByQuestion(scannedPages):
         current["pages"].append((pageNumber, bbox))
     return groups
 
-def renderMarkingGroup(srcDoc, group):
-    qnum = group["qnum"]
-    parts = []
 
-    for pageNumber, bbox in group["pages"]:
+def stitchSegments(srcDoc, segments, outPath):
+    parts = []
+    for pageNumber, bbox in segments:
         x0, top, x1, bottom = bbox
         rect = pymupdf.Rect(x0, top, x1, bottom)
-        pix = srcDoc[pageNumber].get_pixmap(clip=rect, dpi=300)
-        parts.append(pix)
+        parts.append(srcDoc[pageNumber].get_pixmap(clip=rect, dpi=300))
 
     if not parts:
-        print(f"[render] Q{qnum}: no pages, skipping")
         return
-
-    if qnum == "MCQ":
-        out = f"{sys.argv[2]}/{sys.argv[3]}answer_mcq.png"
-    else:
-        out = f"{sys.argv[2]}/{sys.argv[3]}answer_{qnum:02d}.png"
 
     if len(parts) == 1:
-        parts[0].save(out)
+        parts[0].save(outPath)
         return
 
-    images = [Image.frombytes("RGB", (p.width, p.height), p.samples)
-              for p in parts]
-    width = max(im.width for im in images)
-    height = sum(im.height for im in images)
-    canvas = Image.new("RGB", (width, height), "white")
+    imgs = [Image.frombytes("RGB", (p.width, p.height), p.samples) for p in parts]
+    w = max(im.width for im in imgs)
+    h = sum(im.height for im in imgs)
+    canvas = Image.new("RGB", (w, h), "white")
     y = 0
-    for im in images:
+    for im in imgs:
         canvas.paste(im, (0, y))
         y += im.height
-    canvas.save(out)
+    canvas.save(outPath)
 
-scanned = scanMarkingScheme(sys.argv[1])
-groups = groupPagesByQuestion(scanned)
+
+def renderMarkingGroup(srcDoc, group):
+    qnum = group["qnum"]
+    out = f"{sys.argv[2]}/{sys.argv[3]}answer_{qnum:02d}.png"
+    stitchSegments(srcDoc, group["pages"], out)
+
+
+mcqSegments, normalSegments = scanMarkingScheme(sys.argv[1])
+print(f"[marking] {len(mcqSegments)} MCQ segment(s), {len(normalSegments)} normal segment(s)")
 
 src = pymupdf.open(sys.argv[1])
-for group in groups:
+
+if mcqSegments:
+    mcqOut = f"{sys.argv[2]}/{sys.argv[3]}answer_mcq.png"
+    stitchSegments(src, mcqSegments, mcqOut)
+    print(f"[marking] MCQ answer grid → {mcqOut}")
+
+for group in groupPagesByQuestion(normalSegments):
     renderMarkingGroup(src, group)
-    
+
 print(f"rendered marking, took {time.time() - startTime:.1f}s")

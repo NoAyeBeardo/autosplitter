@@ -4,6 +4,7 @@ import os
 import io
 import time
 import re
+import numpy as np
 from collections import defaultdict
 from PIL import Image
 
@@ -34,6 +35,14 @@ mcqSectionRe = re.compile(r"SECTION\s+1")
 
 for page in doc:
     pageText = page.get_text()
+    
+    # some pages have a gray bar which shifts everythign right for some reason
+    strip = pymupdf.Rect(0, 0, page.rect.width * 0.05, page.rect.height)
+    pix = page.get_pixmap(clip=strip, dpi=72, colorspace=pymupdf.csRGB)
+    arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+    hasGrayBar = arr.mean() < 240
+    xLimit = 0.25 if hasGrayBar else 0.13
+    # print(f"[page {page.number}] hasGrayBar={hasGrayBar} xLimit={xLimit}")
 
     if isMcq and not started:
         if mcqSectionRe.search(pageText):
@@ -54,19 +63,18 @@ for page in doc:
             lineX0, lineY0, lineX1, lineY1 = line["bbox"]
 
             if not isMcq and not started:
-                if (("MARKS" in text
-                     or "DO NOT WRITE IN THIS MARGIN" in text
-                     or "Attempt ALL Questions" in text
-                     or "SECTION 1" in text) # should be a tuple but i'm lazy
-                        and lineX0 >= 0.75 * page.rect.width):
-                    started = True
-                    print(f"Started at page {page.number}")
+                if page.number >= int(sys.argv[5]):
+                    marksGate = (("MARKS" in text or "DO NOT WRITE IN THIS MARGIN" in text)
+                                and lineX0 >= 0.75 * page.rect.width)
+                    textGate = "Attempt ALL questions" in text or "SECTION 1" in text
+                    if marksGate or textGate:
+                        started = True
+                        print(f"Started at page {page.number}")
                 continue
-
             if not started:
                 continue
 
-            if isMcq and page.number < 2:
+            if isMcq and page.number < 1:
                 continue
 
             if not isMcq:
@@ -84,7 +92,6 @@ for page in doc:
                         marks.append((67, page.number, spanY0, int(m)))
 
             isQuestion = False
-            xLimit = 0.15 if isMcq else 0.25
             if (text[0].isdigit()
                     and lineX0 < xLimit * page.rect.width
                     and "." in text):
@@ -129,35 +136,6 @@ marks = parentedMarks
 
 candidates = [c for c in candidates if 1 <= c[0] <= 40]
 
-if isMcq:
-    mcqOptionRe = re.compile(r"^[A-E](?:\s|\.|$)")
-    def hasMcqOptions(pageNo, yStart, yEnd):
-        found = set()
-        for block in doc[pageNo].get_text("dict")["blocks"]:
-            if block.get("type") != 0:
-                continue
-            for line in block["lines"]:
-                ly = line["bbox"][1]
-                if ly <= yStart:
-                    continue
-                if ly >= yEnd:
-                    return len(found) >= 2
-                txt = "".join(s["text"] for s in line["spans"]).strip()
-                if mcqOptionRe.match(txt):
-                    found.add(txt[0])
-                    if len(found) >= 2:
-                        return True
-        return len(found) >= 2
-
-    filteredMcq = []
-    for qnum, pno, y0 in candidates:
-        yEnd = min(y0 + 250, doc[pno].rect.height)
-        if hasMcqOptions(pno, y0 + 5, yEnd):
-            filteredMcq.append((qnum, pno, y0))
-        else:
-            print(f"  [mcq] Dropped Q{qnum} at page {pno} y={y0:.0f}")
-    candidates = filteredMcq
-
 filtered = []
 seenQp = {}
 for q, p, y in candidates:
@@ -172,21 +150,26 @@ for q, p, y in candidates:
         filtered.append((q, p, y))
 candidates = filtered
 
-if not isMcq:
-    filteredSeq = []
-    maxQ = 0
-    for q, p, y in candidates:
-        if q <= maxQ:
-            filteredSeq.append((q, p, y))
-        elif maxQ == 0:
-            filteredSeq.append((q, p, y))
-            maxQ = q
-        elif q <= maxQ + 3:
-            filteredSeq.append((q, p, y))
-            maxQ = q
-        else:
-            print(f"Removed Q{q} on page {p} (expected <= Q{maxQ+3})")
-    candidates = filteredSeq
+firstPerQnum = {}
+for q, p, y in candidates:
+    if q not in firstPerQnum:
+        firstPerQnum[q] = (p, y)
+candidates = [(q, p, y) for q, (p, y) in sorted(firstPerQnum.items())]
+
+filteredSeq = []
+maxQ = 0
+for q, p, y in candidates:
+    if q <= maxQ:
+        filteredSeq.append((q, p, y))
+    elif maxQ == 0:
+        filteredSeq.append((q, p, y))
+        maxQ = q
+    elif q <= maxQ + 3:
+        filteredSeq.append((q, p, y))
+        maxQ = q
+    else:
+        print(f"Removed Q{q} on page {p} (expected <= Q{maxQ+3})")
+candidates = filteredSeq
 
 filtered = []
 lastPageForQ = {}
@@ -219,14 +202,14 @@ else:
         print(f"Duplicates:   {len(dupes)} question(s)")
         for q, positions in dupes:
             pages = {p for p, _ in positions}
-            tag = ("expected (multi-page)" if len(pages) == len(positions) else "SAME PAGE !!! HATE CRIME?!?!?!")
-            error = len(pages) != len(positions)
+            tag = ("expected (multi-page)" if len(pages) == len(positions) else "HATE CRIME ?!?!? SAME PAGE!!!")
+            error = len(page) != len(positions)
             print(f"  Q{q:>2}: {positions}  [{tag}]")
 
 print(f"Subquestions: {len(candidateSubquestions)}")
-print(f"len(marks):   {len(marks)}")
+print(f"Marks:        {len(marks)}")
 
-if error:
+if error and candidates:
     print("\nPer question:")
     for q in qs:
         pages = sorted({p for p, _ in byQnum[q]})
@@ -313,8 +296,14 @@ def render(region):
         y += im.height
     canvas.save(out)
 
+with open(f"{sys.argv[6]}/locations.txt", "a") as file:
+    file.write(f"\n{sys.argv[2]}:\n")
+
 regions = questionRegionsMcq() if isMcq else questionRegionsNormal()
 for region in regions:
+    with open(f"{sys.argv[6]}/locations.txt", "a") as file:
+        file.write(f"\nqnum: {region[4]} start: {region[0]:.1f}, at page {region[2]} end: {region[1]:.1f}, at page {region[3]}")
+        file.close()
     render(region)
 
 print("Rendered questions")
