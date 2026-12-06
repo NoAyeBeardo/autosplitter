@@ -41,9 +41,7 @@ for year in years[toConvert]:
             if not iCantSpellConscicse:
                 print(f"  Deleting: {file.name}")
             os.remove(file.path)
-
-    os.remove(f"{yearDir}/locations.txt")
-    with open("{yearDir}/locations.txt", "w") as file:
+    with open(f"{yearDir}/locations.txt", "w") as file:
         file.write(f"Subject: {toConvert}")
         file.close()
 
